@@ -4,18 +4,25 @@
 // Everything is drawn from the physics state — screenshots are real
 // renders of this code, staged by shots.js.
 import { CONFIG } from './config.js';
-import { groundHeight, fieldKind, terraceBand, villageLights } from './terrain.js';
+import {
+  groundHeight, terraceBand, terraceKind, villageLights, palmClusters,
+} from './terrain.js';
+import { cellHash } from './rng.js';
 import { missionFor, nextGate } from './physics.js';
 
 export const VIEW_W = 1280;
 export const VIEW_H = 720;
 const FOCAL = 540;
 
+// v2 palette: flooded steps mirror the dusk sky itself (mauve into
+// peach), so a flooded terrace is unmistakable next to matte green and
+// gold steps. Index 0/1/2 is the step shading (tread / riser shade).
 const FIELD_COLOURS = [
-  ['#6f7fae', '#7d8cb4', '#8d9ab8'], // flooded: mirrors the dusk sky
-  ['#3f6d31', '#4c7f38', '#5a9040'], // young rice
-  ['#a87c2c', '#bc8c34', '#cfa03e'], // ripe gold
+  ['#565d94', '#6b639e', '#846a9c'], // flooded: deep dusk sky reflected
+  ['#2f5527', '#3f6d31', '#54863c'], // young rice
+  ['#8f641f', '#a87c2c', '#c29436'], // ripe gold
 ];
+const BUND = 'rgba(34,42,24,0.85)'; // dark earth bund between steps
 
 export function drawScene(ctx, state, screen, tick) {
   const horizon = 292 - state.pitch * 34 - state.vy * 2.2;
@@ -107,53 +114,123 @@ function drawMountains(ctx, state, horizon) {
   }
 }
 
+// Lateral boundaries aligned to the terrace steps (9 m treads from
+// |x| = 26, see terrain.js), widening on the outer wall. Colour comes
+// from the terrace LEVEL, so each step is one long contour ribbon.
+const STEP_EDGES = [0, 13, 26, 35, 44, 53, 62, 71, 80, 92, 106, 124, 148, 180];
+
 function drawGround(ctx, state, horizon) {
-  // Terraced field patches in perspective, far to near.
   const rows = [];
   for (let z = 820; z >= 14; z -= z > 300 ? 65 : z > 130 ? 34 : 17) rows.push(z);
   for (let r = 0; r < rows.length - 1; r += 1) {
     const zFar = rows[r]; const zNear = rows[r + 1];
     const rowIndex = Math.floor((state.dist + zFar) / 34);
-    for (let col = -8; col < 8; col += 1) {
-      const x0 = col * 19; const x1 = x0 + 19;
-      const midX = x0 + 9.5;
-      // Big terrace patches, not checkerboard: kind changes slowly along
-      // and across the valley; flooded mirrors sit low near the river,
-      // ripe gold climbs the outer steps.
-      const bandRaw = terraceBand(state.dist + zFar, midX);
-      let kind = fieldKind(Math.floor(rowIndex / 3), Math.floor((col + 40) / 2));
-      if (bandRaw === 0 && kind === 2) kind = 0;
-      if (bandRaw >= 3 && kind === 0) kind = 2;
-      const band = Math.min(2, bandRaw % 3);
-      const p1 = project(state, horizon, x0, groundHeight(state.dist + zFar, x0), zFar);
-      const p2 = project(state, horizon, x1, groundHeight(state.dist + zFar, x1), zFar);
-      const p3 = project(state, horizon, x1, groundHeight(state.dist + zNear, x1), zNear);
-      const p4 = project(state, horizon, x0, groundHeight(state.dist + zNear, x0), zNear);
-      ctx.fillStyle = FIELD_COLOURS[kind][band];
-      ctx.beginPath();
-      ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y);
-      ctx.lineTo(p3.x, p3.y); ctx.lineTo(p4.x, p4.y);
-      ctx.closePath(); ctx.fill();
-      ctx.strokeStyle = 'rgba(38,52,30,0.45)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
+    const rowBlock = Math.floor(rowIndex / 2); // crop rotates along the valley
+    for (const side of [-1, 1]) {
+      for (let s = 0; s < STEP_EDGES.length - 1; s += 1) {
+        const x0 = side * STEP_EDGES[s];
+        const x1 = side * STEP_EDGES[s + 1];
+        const midX = (x0 + x1) / 2;
+        const band = terraceBand(state.dist + zFar, midX);
+        const kind = terraceKind(band, rowBlock, side);
+        // Alternate tread shading by level and along the valley, so
+        // steps separate and long ribbons break into field lengths.
+        const shade = (band + rowBlock) % 3 === 0 ? 2 : band % 2 === 0 ? 1 : 0;
+        const p1 = project(state, horizon, x0, groundHeight(state.dist + zFar, x0), zFar);
+        const p2 = project(state, horizon, x1, groundHeight(state.dist + zFar, x1), zFar);
+        const p3 = project(state, horizon, x1, groundHeight(state.dist + zNear, x1), zNear);
+        const p4 = project(state, horizon, x0, groundHeight(state.dist + zNear, x0), zNear);
+        ctx.fillStyle = FIELD_COLOURS[kind][shade];
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y);
+        ctx.lineTo(p3.x, p3.y); ctx.lineTo(p4.x, p4.y);
+        ctx.closePath(); ctx.fill();
+        // Sun glint down the middle of a flooded tread.
+        if (kind === 0 && zNear < 420) {
+          ctx.strokeStyle = 'rgba(255,196,140,0.35)';
+          ctx.lineWidth = Math.max(1, 46 / zNear);
+          ctx.beginPath();
+          ctx.moveTo((p1.x + p2.x) / 2, p1.y);
+          ctx.lineTo((p4.x + p3.x) / 2, p4.y);
+          ctx.stroke();
+        }
+        // Dark bund along the step edge (the contour line itself) —
+        // only where the level changes, never a full grid.
+        if (s >= 1) {
+          ctx.strokeStyle = BUND;
+          ctx.lineWidth = Math.max(1, Math.min(4.5, 130 / zNear));
+          ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p4.x, p4.y); ctx.stroke();
+        }
+        // Sparse cross-bund: one field division every few rows,
+        // offset per step so divisions never line up into a grid.
+        const offset = Math.floor(cellHash(s * 3 + (side > 0 ? 40 : 0), 7) * 3);
+        if ((rowIndex + offset) % 3 === 0 && s >= 1) {
+          ctx.strokeStyle = 'rgba(30,38,20,0.72)';
+          ctx.lineWidth = Math.max(1.2, Math.min(4, 120 / zNear));
+          ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+        }
+      }
     }
     drawRiverSlice(ctx, state, horizon, zFar, zNear);
   }
+  drawPalms(ctx, state, horizon);
   drawVillageLights(ctx, state, horizon);
+}
+
+// Palm silhouettes on the bunds: curved trunk, drooping fronds. Drawn
+// far to near so nearer trees overlap the steps behind them.
+function drawPalms(ctx, state, horizon) {
+  const segLen = 110;
+  const first = Math.floor(state.dist / segLen);
+  const palms = [];
+  for (let seg = first; seg < first + 8; seg += 1) {
+    for (const palm of palmClusters(seg)) {
+      const ahead = seg * segLen + palm.along * segLen - state.dist;
+      if (ahead > 36 && ahead < 700) palms.push({ ...palm, ahead });
+    }
+  }
+  palms.sort((a, b) => b.ahead - a.ahead);
+  for (const palm of palms) {
+    const base = project(state, horizon, palm.x,
+      groundHeight(state.dist + palm.ahead, palm.x), palm.ahead);
+    const h = Math.min(155, (540 / palm.ahead) * 18 * palm.tall);
+    if (h < 9) continue;
+    const topX = base.x + palm.lean * h * 0.45;
+    const topY = base.y - h;
+    ctx.strokeStyle = 'rgba(38,34,26,0.9)';
+    ctx.lineWidth = Math.max(1.2, h * 0.045);
+    ctx.beginPath();
+    ctx.moveTo(base.x, base.y);
+    ctx.quadraticCurveTo(base.x + palm.lean * h * 0.12, base.y - h * 0.6, topX, topY);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(26,52,30,0.92)';
+    ctx.lineWidth = Math.max(1.1, h * 0.035);
+    for (let f = 0; f < 7; f += 1) {
+      const ang = Math.PI * (0.08 + f * 0.14); // fan of fronds
+      const len = h * (0.42 + (f % 3) * 0.07);
+      const ex = topX + Math.cos(ang) * len * (f < 3.5 ? -1 : 1) * 0.9;
+      const ey = topY - Math.sin(ang) * len * 0.45 + len * 0.38;
+      ctx.beginPath();
+      ctx.moveTo(topX, topY);
+      ctx.quadraticCurveTo(topX + (ex - topX) * 0.55, topY - len * 0.34, ex, ey);
+      ctx.stroke();
+    }
+  }
 }
 
 function riverCentre(dist) { return Math.sin(dist / 420) * 17; }
 
 function drawRiverSlice(ctx, state, horizon, zFar, zNear) {
+  // A narrow winding river, not a runway centreline: half the v1
+  // width, deep reflective water with the sunset on it.
   const cFar = riverCentre(state.dist + zFar);
   const cNear = riverCentre(state.dist + zNear);
-  const w = 8.5;
+  const w = 4.2;
   const p1 = project(state, horizon, cFar - w, 0.4, zFar);
   const p2 = project(state, horizon, cFar + w, 0.4, zFar);
   const p3 = project(state, horizon, cNear + w, 0.4, zNear);
   const p4 = project(state, horizon, cNear - w, 0.4, zNear);
-  ctx.fillStyle = '#c98a5e';
+  ctx.fillStyle = '#a86a52';
   ctx.beginPath();
   ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y);
   ctx.lineTo(p3.x, p3.y); ctx.lineTo(p4.x, p4.y);
@@ -161,6 +238,9 @@ function drawRiverSlice(ctx, state, horizon, zFar, zNear) {
 }
 
 function drawVillageLights(ctx, state, horizon) {
+  // Tiny huts with lit windows along the river: place and scale, and
+  // the reason the parcel route exists. Halo first, then the hut
+  // silhouette, then the warm window itself.
   const segLen = 190;
   const first = Math.floor(state.dist / segLen);
   for (let seg = first; seg < first + 5; seg += 1) {
@@ -168,37 +248,80 @@ function drawVillageLights(ctx, state, horizon) {
       const ahead = seg * segLen + light.along * segLen - state.dist;
       if (ahead < 24 || ahead > 780) continue;
       const p = project(state, horizon, light.x, 2.5, ahead);
-      const r = Math.max(1.4, 130 / ahead);
-      ctx.fillStyle = light.warm > 0.5 ? 'rgba(255,196,96,0.95)' : 'rgba(255,224,150,0.9)';
+      const r = Math.max(1.6, 150 / ahead);
+      const halo = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r * 4.5);
+      halo.addColorStop(0, 'rgba(255,198,100,0.5)');
+      halo.addColorStop(1, 'rgba(255,198,100,0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath(); ctx.arc(p.x, p.y, r * 4.5, 0, Math.PI * 2); ctx.fill();
+      if (ahead < 520) {
+        const w = Math.max(6, 4400 / ahead);
+        const h = w * 0.62;
+        ctx.fillStyle = 'rgba(30,26,38,0.88)';
+        ctx.beginPath(); // walls + pitched roof in one silhouette
+        ctx.moveTo(p.x - w / 2, p.y + h * 0.4);
+        ctx.lineTo(p.x - w / 2, p.y - h * 0.25);
+        ctx.lineTo(p.x, p.y - h * 0.75);
+        ctx.lineTo(p.x + w / 2, p.y - h * 0.25);
+        ctx.lineTo(p.x + w / 2, p.y + h * 0.4);
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.fillStyle = light.warm > 0.5 ? 'rgba(255,196,96,0.98)' : 'rgba(255,228,160,0.95)';
       ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
     }
   }
 }
 
 function drawThermals(ctx, state, horizon, tick) {
+  // v2: a narrow rising spiral, not a translucent rectangle. Two
+  // helical strands + drifting motes keep the terraces and the ring
+  // readable through the column. Visual width is capped — the physics
+  // half-width (CONFIG.thermalHalfWidth) is unchanged; only the ink
+  // stops washing out the centre of the frame when a column is close.
   for (const th of state.thermals) {
     const ahead = th.dist - state.dist;
     if (ahead < -60 || ahead > 760) continue;
     const base = project(state, horizon, th.x, 0, Math.max(26, ahead));
     const top = project(state, horizon, th.x, 190, Math.max(26, ahead));
-    const w = Math.max(7, CONFIG.thermalHalfWidth * base.scale);
-    const grad = ctx.createLinearGradient(0, top.y, 0, base.y);
-    grad.addColorStop(0, 'rgba(255,220,160,0.05)');
-    grad.addColorStop(1, 'rgba(255,196,110,0.34)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(base.x - w, top.y, w * 2, base.y - top.y);
-    // Rising rings inside the column.
-    ctx.strokeStyle = 'rgba(255,226,170,0.55)';
-    ctx.lineWidth = Math.max(1.2, 90 / Math.max(60, ahead));
-    for (let i = 0; i < 4; i += 1) {
-      const phase = ((tick / 1600) + i / 4) % 1;
-      const y = base.y - phase * (base.y - top.y);
-      const rw = w * (0.45 + phase * 0.5);
+    const w = Math.max(9, Math.min(88, CONFIG.thermalHalfWidth * base.scale * 0.62));
+    const height = base.y - top.y;
+    if (height < 24) continue;
+    // Faint warm core, far narrower than the old wash.
+    const core = ctx.createLinearGradient(0, top.y, 0, base.y);
+    core.addColorStop(0, 'rgba(255,220,160,0)');
+    core.addColorStop(1, 'rgba(255,196,110,0.13)');
+    ctx.fillStyle = core;
+    ctx.beginPath();
+    ctx.ellipse(base.x, (base.y + top.y) / 2, w * 0.42, height / 2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Helical strands winding up the column.
+    for (const strand of [0, Math.PI]) {
       ctx.beginPath();
-      ctx.ellipse(base.x, y, rw, rw * 0.22, 0, 0, Math.PI * 2);
+      for (let i = 0; i <= 42; i += 1) {
+        const t = i / 42;
+        const ang = strand + t * Math.PI * 5 + tick / 520;
+        const radius = w * (0.34 + t * 0.5);
+        const x = base.x + Math.cos(ang) * radius;
+        const y = base.y - t * height + Math.sin(ang) * radius * 0.16;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = strand === 0
+        ? 'rgba(255,228,170,0.85)' : 'rgba(255,196,120,0.55)';
+      ctx.lineWidth = Math.max(1.6, Math.min(4.2, 260 / Math.max(60, ahead)));
       ctx.stroke();
     }
-    if (ahead > 40 && ahead < 420) {
+    // Motes carried up inside the spiral.
+    ctx.fillStyle = 'rgba(255,236,190,0.85)';
+    for (let i = 0; i < 14; i += 1) {
+      const t = ((tick / 2400) + i / 14) % 1;
+      const ang = i * 2.4 + t * Math.PI * 5 + tick / 520;
+      const radius = w * (0.2 + t * 0.55);
+      const x = base.x + Math.cos(ang) * radius;
+      const y = base.y - t * height;
+      const r = Math.max(1, Math.min(3, 150 / Math.max(60, ahead))) * (1 - t * 0.4);
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    }
+    if (ahead > 130 && ahead < 420) {
       label(ctx, 'THERMAL', base.x, top.y - 8, Math.max(11, 2600 / ahead), '#ffe2aa');
     }
   }
@@ -257,82 +380,134 @@ function drawGlider(ctx, state, tick) {
   ctx.translate(cx, cy);
   ctx.rotate(roll);
   const span = 470;
-  // Long glider wing, swept tips, orange stripes.
-  const wing = ctx.createLinearGradient(-span / 2, 0, span / 2, 0);
-  wing.addColorStop(0, '#e8e2d4'); wing.addColorStop(0.5, '#fdf8ec');
-  wing.addColorStop(1, '#e8e2d4');
-  ctx.fillStyle = wing;
-  ctx.beginPath();
-  ctx.moveTo(-span / 2, -16);
-  ctx.quadraticCurveTo(-span / 4, -36, 0, -30);
-  ctx.quadraticCurveTo(span / 4, -36, span / 2, -16);
-  ctx.lineTo(span / 2 - 14, 8);
-  ctx.quadraticCurveTo(0, -2, -span / 2 + 14, 8);
-  ctx.closePath(); ctx.fill();
-  ctx.strokeStyle = 'rgba(90,70,50,0.5)'; ctx.lineWidth = 1.6; ctx.stroke();
-  ctx.fillStyle = '#e86a2c';
+  // v2 wing: real dihedral — each panel rises from root to tip, the
+  // sunlit top surface is bright, the trailing underside falls into
+  // shade, and the low wing darkens further in a bank. Reads as a
+  // wing in three dimensions, not a flat top-down cut-out.
   for (const side of [-1, 1]) {
+    const tipX = side * span / 2;
+    const rootY = -14; const tipY = -52; // dihedral rise
+    const lowWing = Math.sign(state.bank) === side && Math.abs(state.bank) > 0.12;
+    const wing = ctx.createLinearGradient(0, rootY - 18, 0, rootY + 22);
+    wing.addColorStop(0, lowWing ? '#e6dcc6' : '#fffaf0');
+    wing.addColorStop(0.62, lowWing ? '#cfc2a8' : '#f0e6d2');
+    wing.addColorStop(1, '#a99a80'); // shaded underside at the trailing edge
+    ctx.fillStyle = wing;
     ctx.beginPath();
-    ctx.moveTo(side * (span / 2 - 58), -19);
-    ctx.lineTo(side * (span / 2 - 6), -13);
-    ctx.lineTo(side * (span / 2 - 20), 0);
-    ctx.lineTo(side * (span / 2 - 70), -4);
+    ctx.moveTo(0, rootY - 17);
+    ctx.quadraticCurveTo(side * span * 0.28, (rootY + tipY) / 2 - 17, tipX, tipY);
+    ctx.lineTo(tipX - side * 16, tipY + 25);
+    ctx.quadraticCurveTo(side * span * 0.28, (rootY + tipY) / 2 + 15, 0, rootY + 17);
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = 'rgba(90,70,50,0.55)'; ctx.lineWidth = 1.6; ctx.stroke();
+    // Aileron hinge line + rib shading toward the tip.
+    ctx.strokeStyle = 'rgba(120,100,74,0.45)'; ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(side * span * 0.30, -27);
+    ctx.quadraticCurveTo(side * span * 0.40, -36, tipX - side * 22, tipY + 17);
+    ctx.stroke();
+    // Orange tip band, following the dihedral.
+    ctx.fillStyle = '#e86a2c';
+    ctx.beginPath();
+    ctx.moveTo(side * (span / 2 - 62), tipY + 7);
+    ctx.lineTo(tipX - side * 3, tipY + 1);
+    ctx.lineTo(tipX - side * 17, tipY + 24);
+    ctx.lineTo(side * (span / 2 - 74), tipY + 27);
+    ctx.closePath(); ctx.fill();
+    // Winglet flicking up at the tip.
+    ctx.fillStyle = '#d95d24';
+    ctx.beginPath();
+    ctx.moveTo(tipX - side * 4, tipY + 2);
+    ctx.lineTo(tipX + side * 7, tipY - 17);
+    ctx.lineTo(tipX - side * 13, tipY + 16);
     ctx.closePath(); ctx.fill();
   }
-  // Airbrakes pop up when braking.
+  // Airbrakes pop up when braking, sitting on the dihedral wing.
   if (state.braking) {
     ctx.fillStyle = '#c94f22';
-    for (const side of [-1, 1]) ctx.fillRect(side * 118 - 22, -42, 44, 17);
+    for (const side of [-1, 1]) ctx.fillRect(side * 118 - 22, -52, 44, 17);
   }
-  // Fuselage tapering to the tail, canopy, pilot.
-  const body = ctx.createLinearGradient(0, -34, 0, 44);
-  body.addColorStop(0, '#fdf8ec'); body.addColorStop(1, '#cfc4ae');
+  // Fuselage: side-lit so it has volume — bright spine, shaded flanks.
+  const body = ctx.createLinearGradient(-26, 0, 26, 0);
+  body.addColorStop(0, '#b7a98f');
+  body.addColorStop(0.42, '#fdf8ec');
+  body.addColorStop(0.72, '#e9dfca');
+  body.addColorStop(1, '#9c8d72');
   ctx.fillStyle = body;
   ctx.beginPath();
-  ctx.moveTo(0, -52);
-  ctx.quadraticCurveTo(27, -30, 24, 8);
+  ctx.moveTo(0, -54);
+  ctx.quadraticCurveTo(27, -32, 24, 8);
   ctx.quadraticCurveTo(18, 40, 7, 58);
   ctx.lineTo(-7, 58);
   ctx.quadraticCurveTo(-18, 40, -24, 8);
-  ctx.quadraticCurveTo(-27, -30, 0, -52);
+  ctx.quadraticCurveTo(-27, -32, 0, -54);
   ctx.closePath(); ctx.fill();
   ctx.strokeStyle = 'rgba(90,70,50,0.55)'; ctx.stroke();
-  ctx.fillStyle = '#2e4a5e';
-  ctx.beginPath(); ctx.ellipse(0, -30, 15, 21, 0, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = 'rgba(190,230,245,0.8)';
-  ctx.beginPath(); ctx.ellipse(-5, -38, 6, 10, -0.4, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = '#8a5a34';
-  ctx.beginPath(); ctx.arc(0, -24, 7.5, 0, Math.PI * 2); ctx.fill(); // pilot helmet
-  ctx.fillStyle = '#e86a2c';
-  ctx.fillRect(-7.5, -27, 15, 4);
-  // Tailplane and fin.
-  ctx.fillStyle = '#f3ecdc';
+  // Orange cheatline down the flank.
+  ctx.strokeStyle = '#e86a2c'; ctx.lineWidth = 3.4;
   ctx.beginPath();
-  ctx.moveTo(-72, 52); ctx.lineTo(72, 52); ctx.lineTo(58, 66); ctx.lineTo(-58, 66);
+  ctx.moveTo(-20, -6); ctx.quadraticCurveTo(-14, 26, -6, 52);
+  ctx.moveTo(20, -6); ctx.quadraticCurveTo(14, 26, 6, 52);
+  ctx.stroke();
+  ctx.fillStyle = '#2e4a5e';
+  ctx.beginPath(); ctx.ellipse(0, -32, 15, 21, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(190,230,245,0.85)';
+  ctx.beginPath(); ctx.ellipse(-5, -40, 6, 10, -0.4, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#8a5a34';
+  ctx.beginPath(); ctx.arc(0, -26, 7.5, 0, Math.PI * 2); ctx.fill(); // pilot helmet
+  ctx.fillStyle = '#e86a2c';
+  ctx.fillRect(-7.5, -29, 15, 4);
+  // Tailplane with its own slight dihedral, and the fin.
+  ctx.fillStyle = '#efe6d2';
+  ctx.beginPath();
+  ctx.moveTo(-74, 44); ctx.lineTo(0, 54); ctx.lineTo(74, 44);
+  ctx.lineTo(60, 62); ctx.lineTo(0, 68); ctx.lineTo(-60, 62);
   ctx.closePath(); ctx.fill(); ctx.stroke();
   ctx.fillStyle = '#e86a2c';
   ctx.beginPath();
-  ctx.moveTo(-4, 34); ctx.lineTo(0, 6); ctx.lineTo(9, 34); ctx.lineTo(9, 58); ctx.lineTo(-4, 58);
+  ctx.moveTo(-4, 34); ctx.lineTo(0, 4); ctx.lineTo(10, 34); ctx.lineTo(10, 58); ctx.lineTo(-4, 58);
   ctx.closePath(); ctx.fill();
-  // The parcel crate slung underneath — red cross when fragile.
-  ctx.strokeStyle = 'rgba(60,44,28,0.9)'; ctx.lineWidth = 2.4;
+  // The parcel: a wooden crate slung on ropes under the fuselage,
+  // swaying gently. Fragile = red-and-white hazard tape and a red
+  // strap — deliberately NOT a medical cross (v1 read as an ambulance).
+  const sway = Math.sin(tick / 780) * 3 - state.bank * 7;
+  ctx.strokeStyle = 'rgba(60,44,28,0.92)'; ctx.lineWidth = 2.4;
   ctx.beginPath();
-  ctx.moveTo(-13, 22); ctx.lineTo(-19, 52);
-  ctx.moveTo(13, 22); ctx.lineTo(19, 52);
+  ctx.moveTo(-12, 20); ctx.lineTo(-20 + sway, 58);
+  ctx.moveTo(12, 20); ctx.lineTo(20 + sway, 58);
+  ctx.moveTo(0, 34); ctx.lineTo(sway, 58);
   ctx.stroke();
-  ctx.fillStyle = state.fragile ? '#f6e3d8' : '#b07a3e';
-  ctx.fillRect(-24, 52, 48, 36);
+  ctx.save();
+  ctx.translate(sway, 58);
+  ctx.rotate(sway * 0.006);
+  const crate = ctx.createLinearGradient(0, 0, 0, 38);
+  crate.addColorStop(0, state.fragile ? '#e8c9a0' : '#c08a48');
+  crate.addColorStop(1, state.fragile ? '#c49a68' : '#8f622c');
+  ctx.fillStyle = crate;
+  ctx.fillRect(-25, 0, 50, 38);
   ctx.strokeStyle = '#6e4a22'; ctx.lineWidth = 2;
-  ctx.strokeRect(-24, 52, 48, 36);
-  ctx.beginPath();
-  ctx.moveTo(-24, 70); ctx.lineTo(24, 70);
-  ctx.moveTo(0, 52); ctx.lineTo(0, 88);
+  ctx.strokeRect(-25, 0, 50, 38);
+  ctx.strokeStyle = 'rgba(110,74,34,0.75)'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); // plank seams + rope net diagonals
+  ctx.moveTo(-25, 13); ctx.lineTo(25, 13);
+  ctx.moveTo(-25, 26); ctx.lineTo(25, 26);
+  ctx.moveTo(-25, 0); ctx.lineTo(25, 38);
+  ctx.moveTo(25, 0); ctx.lineTo(-25, 38);
   ctx.stroke();
   if (state.fragile) {
+    // Hazard tape across the lid, red strap around the middle.
+    for (let i = 0; i < 6; i += 1) {
+      ctx.fillStyle = i % 2 ? '#f6efe2' : '#d92c1e';
+      ctx.beginPath();
+      ctx.moveTo(-25 + i * 9, 0); ctx.lineTo(-19 + i * 9, 0);
+      ctx.lineTo(-23 + i * 9, 9); ctx.lineTo(-29 + i * 9, 9);
+      ctx.closePath(); ctx.fill();
+    }
     ctx.fillStyle = '#d92c1e';
-    ctx.fillRect(-4, 58, 8, 24);
-    ctx.fillRect(-12, 66, 24, 8);
+    ctx.fillRect(-25, 16, 50, 6);
+    label(ctx, 'FRAGILE', 0, 35, 10, '#fff3e2');
   }
+  ctx.restore();
   ctx.restore();
 }
 
@@ -374,14 +549,14 @@ function drawHud(ctx, state) {
   ctx.fillStyle = low ? '#ff5a4e' : '#ffb84e';
   const frac = Math.max(0, Math.min(1, state.daylight / 60));
   if (frac > 0.01) roundedBar(ctx, VIEW_W - 272, 78, 230 * frac, 14);
-  // Mission and message, top centre.
-  label(ctx, missionFor(state), VIEW_W / 2, 46, 23, '#ffffff');
-  if (state.messageTime < 4.5) {
-    label(ctx, state.message, VIEW_W / 2, 80, 21,
-      state.fragile ? '#ffb3ab' : '#ffe2aa');
-  }
-  if (state.fragile) {
-    label(ctx, 'FRAGILE PARCEL ABOARD', VIEW_W / 2, 112, 20, '#ff7a6e');
+  // One strong line, top centre (v2 declutter): the mission line
+  // already says FRAGILE when it matters, and the ring carries its
+  // own label — the old message + FRAGILE PARCEL ABOARD stack said
+  // the same thing three times over the sunset. A transient message
+  // still shows, but never stacked under a fragile mission line.
+  label(ctx, missionFor(state), VIEW_W / 2, 48, 24, '#ffffff');
+  if (state.messageTime < 4.5 && !state.fragile) {
+    label(ctx, state.message, VIEW_W / 2, 82, 21, '#ffe2aa');
   }
   drawInstruments(ctx, state);
 }
