@@ -14,14 +14,14 @@ export function stageShot(name, seed = 7) {
     state.parcels = 4; state.missed = 0; state.score = 480;
     state.daylight = 8.4; state.hull = 84;
     state.dist = 1840; state.x = -6; state.alt = 96;
-    state.speed = 118; state.bank = 0.34; state.pitch = 0.35;
+    state.speed = 118; state.bank = 0.42; state.pitch = 0.35;
     state.vy = 2.8; state.heading = 102; state.inThermal = false;
-    state.message = 'Fragile parcel — thread the small ring!';
-    state.messageTime = 0;
     placeGate(state, 64, 4, 99);
     armNextParcel(state); // carrying parcel 5: fragile, ring shrinks
-    state.message = 'Fragile parcel — thread the small ring!';
-    state.messageTime = 0;
+    // v2 declutter: mission line + ring label carry the cover; no
+    // third line repeating "fragile" over the sunset.
+    state.message = '';
+    state.messageTime = 99;
     placeThermal(state, 150, -30);
     return { state, screen: 'play' };
   }
@@ -31,7 +31,7 @@ export function stageShot(name, seed = 7) {
     state.parcels = 2; state.score = 240;
     state.daylight = 31.6; state.hull = 100;
     state.dist = 920; state.x = 14; state.alt = 88;
-    state.speed = 96; state.bank = -0.22; state.pitch = 0.8;
+    state.speed = 96; state.bank = -0.3; state.pitch = 0.8;
     state.vy = 6.4; state.heading = 83; state.inThermal = true;
     state.message = 'Thermal! Hold to climb.';
     state.messageTime = 0;
