@@ -27,6 +27,20 @@ export function fieldKind(row, col) {
   return 2;               // ripe gold
 }
 
+// Terrace-first colouring (v2): the crop is chosen by terrace LEVEL, so
+// each step reads as one long contour ribbon running up the valley wall
+// instead of a checkerboard of square patches. The pattern rotates
+// slowly along the valley (rowBlock changes every few rows) and the two
+// walls are offset, so flooded mirror strips alternate with green and
+// gold steps without ever forming a uniform grid. The flat valley floor
+// (band 0, beside the river) stays mostly flooded/green.
+export function terraceKind(band, rowBlock, side) {
+  if (band === 0) return cellHash(rowBlock, side * 7 + 3) < 0.55 ? 0 : 1;
+  const cycle = [0, 1, 2, 1, 0, 2]; // flooded, green, gold, green, ...
+  const shift = Math.floor(cellHash(rowBlock, side * 13 + band) * 3);
+  return cycle[(band + shift + (side > 0 ? 2 : 0)) % cycle.length];
+}
+
 // Village light positions along the river, deterministic per segment:
 // lamps come on as the daylight gauge falls, which is the game's clock.
 export function villageLights(segment) {
@@ -40,4 +54,25 @@ export function villageLights(segment) {
     });
   }
   return lights;
+}
+
+// Palm clusters on the terrace bunds (v2): deterministic per segment,
+// planted on the steps (|x| 30-68) with an occasional tree by the river.
+// They give the valley scale and place — a checkerboard has neither.
+// Pure function of the segment, like the village lights.
+export function palmClusters(segment) {
+  const palms = [];
+  const n = 6 + Math.floor(cellHash(segment, 57) * 4);
+  for (let i = 0; i < n; i += 1) {
+    const side = cellHash(segment, i * 5 + 11) < 0.5 ? -1 : 1;
+    const onStep = cellHash(segment, i * 5 + 12) < 0.82;
+    palms.push({
+      x: side * (onStep ? 30 + cellHash(segment, i * 5 + 13) * 38
+        : 17 + cellHash(segment, i * 5 + 13) * 7),
+      along: cellHash(segment, i * 5 + 14),
+      lean: (cellHash(segment, i * 5 + 15) - 0.5) * 0.7,
+      tall: 0.8 + cellHash(segment, i * 5 + 16) * 0.55,
+    });
+  }
+  return palms;
 }
