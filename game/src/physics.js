@@ -1,224 +1,156 @@
-// Paddy Duster flight model — pure, fixed-timestep, no rendering, no
-// clock, no unseeded random. The browser loop and the bot simulation
-// step this exact code, so the tested game is the shipped game.
-//
-// The one idea: a crop-duster earns its living low and slow over the
-// paddies, but everything pulls against that. Spray only counts low
-// over a marked plot; the tank and the fuel both run dry; crosswind
-// gusts blow the pass sideways; the village must never be sprayed;
-// and the only refill is a touch-and-go on a short grass strip.
+// Flight model: helicopter + swinging winch stretcher (pendulum).
+// Pure and deterministic — fixed timestep, no clock, no random.
 import { CONFIG } from './config.js';
-import { groundHeight } from './terrain.js';
+import { buildCoast, activeClimber, nearestPad, MISSIONS, missionRescued } from './rescue.js';
 import { windAt } from './wind.js';
-import {
-  buildCourse, nextPlot, plotUnder, villageUnder, stripUnder,
-} from './spray.js';
 
-// Re-exported so render/main/tests have one import surface for state.
-export { nextPlot } from './spray.js';
-export { missionFor, missionNumber } from './missions.js';
-
-export function createSortie(seed = 7) {
+export function createSortie() {
   return {
-    seed, time: 0, dist: 0, x: 0,
-    alt: CONFIG.startAltitude, speed: CONFIG.startSpeed,
-    throttle: CONFIG.startThrottle,
-    vy: 0, bank: 0, pitch: 0, heading: 90,
-    fuel: CONFIG.fuelStart, tank: CONFIG.tankStart,
-    hull: CONFIG.hullStart,
-    plots: 0, missed: 0, score: 0, fines: 0, landings: 0,
-    spraying: false, sprayEffective: false,
-    wind: 0, stalled: false, scraping: false,
-    refilled: false, landedFinal: false,
-    course: buildCourse(seed),
-    message: 'Spray the marked plots. Stay low, watch the tank.',
-    messageTime: 0,
-    over: false, won: false, endReason: '',
+    time: 0,
+    mission: 0,
+    phase: 'title', // title | flying | won | lost
+    message: '',
+    score: 0,
+    rescuedTotal: 0,
+    coast: buildCoast(),
+    heli: {
+      s: 240, lat: -6, alt: 64, vs: 0, vlat: 0, valt: 0,
+      heading: 18, fuel: 100, hull: 100, landed: false,
+    },
+    winch: { len: 6, angle: 0, angVel: 0, carrying: null },
+    wind: 0,
+    events: [],
   };
 }
 
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
-// Height above the ground directly below, in metres.
-export function agl(state) {
-  return state.alt - groundHeight(state.dist, state.x);
+// Where the stretcher hangs right now, in coast coordinates.
+export function stretcherPos(state) {
+  const h = state.heli;
+  const w = state.winch;
+  return {
+    s: h.s + Math.sin(w.angle) * w.len * 0.55,
+    lat: h.lat + Math.sin(w.angle) * w.len,
+    alt: h.alt - Math.cos(w.angle) * w.len,
+  };
 }
 
-// input: { bank: -1..1, pitch: -1..1 (1 = nose up), throttleDelta: -1..1
-// (hold W/S), throttleSet: 0..1 or null (mouse wheel / bot), spray: bool }
+export function speedKmh(state) {
+  const h = state.heli;
+  return Math.hypot(h.vs, h.vlat) * 3.6;
+}
+
+// input: {collective, lateral, forward, winch} each -1..1 (winch +1 out)
 export function stepSortie(state, input, dt) {
-  if (state.over) return state;
-  const bankIn = clamp(input.bank || 0, -1, 1);
-  const pitchIn = clamp(input.pitch || 0, -1, 1);
+  if (state.phase !== 'flying') return state;
   state.time += dt;
-  state.messageTime += dt;
+  state.events = [];
+  const h = state.heli;
+  const w = state.winch;
+  state.wind = windAt(state);
 
-  // Throttle: a lever you set and leave, not a button you hold. W/S
-  // nudge it, the wheel sets it directly, fuel decides how long the
-  // setting is affordable.
-  if (input.throttleSet !== null && input.throttleSet !== undefined) {
-    state.throttle = clamp(input.throttleSet, 0, 1);
-  } else if (input.throttleDelta) {
-    state.throttle = clamp(state.throttle + input.throttleDelta * dt * 0.55, 0, 1);
+  // --- helicopter velocity chases the pilot's demand, wind shoves ---
+  const wantVs = input.forward * CONFIG.maxSpeed;
+  const wantVlat = input.lateral * CONFIG.maxLateral + state.wind * 0.55;
+  const wantValt = input.collective * CONFIG.maxClimb;
+  const ease = 1 - Math.exp(-dt * 1.6);
+  h.vs += (wantVs - h.vs) * ease;
+  h.vlat += (wantVlat - h.vlat) * ease;
+  h.valt += (wantValt - h.valt) * (1 - Math.exp(-dt * 2.2));
+  h.s = clamp(h.s + h.vs * dt, 60, CONFIG.coastLength - 60);
+  h.lat = clamp(h.lat + h.vlat * dt, -95, CONFIG.cliffLat + 14);
+  h.alt += h.valt * dt;
+  h.heading = 18 + h.vlat * 1.4 + h.vs * 0.12;
+
+  // --- fuel: hover is thirsty, fast forward flight thirstier ---
+  const burn = CONFIG.fuelBurnHover
+    + CONFIG.fuelBurnFast * Math.abs(h.vs) / CONFIG.maxSpeed
+    + (w.carrying ? 0.12 : 0);
+  h.fuel = Math.max(0, h.fuel - burn * dt);
+  if (h.fuel <= 0) {
+    h.valt -= 9 * dt;
+    if (h.alt <= 4) return lose(state, 'Fuel dry — ditched in the surf');
   }
-  const burn = CONFIG.fuelIdleBurn +
-    (CONFIG.fuelFullBurn - CONFIG.fuelIdleBurn) * state.throttle * state.throttle;
-  state.fuel = Math.max(0, state.fuel - burn * dt);
 
-  // Controls answer at every speed, but mushy when stalled.
-  const authority = state.stalled ? 0.35 : 1;
-  state.bank += (bankIn - state.bank) * Math.min(1, dt * 5.5);
-  state.pitch += (pitchIn - state.pitch) * Math.min(1, dt * 4.5);
+  // --- winch cable and pendulum swing ---
+  w.len = clamp(w.len + input.winch * CONFIG.winchRate * dt, 4, CONFIG.winchMax);
+  const pendAccel = -(9.81 / Math.max(6, w.len)) * Math.sin(w.angle)
+    - h.vlat * 0.045 - state.wind * 0.012;
+  w.angVel += pendAccel * dt;
+  w.angVel *= Math.exp(-dt * 0.55);
+  w.angle = clamp(w.angle + w.angVel * dt, -0.85, 0.85);
 
-  // Speed: engine thrust pulls toward the speed the throttle can hold,
-  // drag and climb spend it, a dive buys it back. Full throttle is
-  // fast and thirsty; idle is a glide toward the stall.
-  const thrustSpeed = 52 + state.throttle * 138;
-  let accel = (thrustSpeed - state.speed) * 0.42;
-  accel += -state.pitch * 24; // dive +, climb -
-  state.speed = clamp(state.speed + accel * dt, CONFIG.minSpeed, CONFIG.maxSpeed);
-  state.stalled = state.speed < CONFIG.stallSpeed;
+  const hook = stretcherPos(state);
+  const slow = Math.hypot(h.vs, h.vlat) < CONFIG.attachSpeed;
 
-  // Vertical: pitch climbs only while the wing is flying and the
-  // engine can pay for it; a stall drops the nose whatever you hold.
-  let vy = state.pitch > 0
-    ? state.pitch * (2.2 + state.throttle * 5.6)
-    : state.pitch * 9.5;
-  if (state.stalled) vy -= (CONFIG.stallSpeed - state.speed) * 0.30 + 2.5;
-  state.vy = vy;
-  state.alt += vy * dt;
-  if (state.alt > 240) state.alt = 240;
-
-  // Lateral: bank turns across the valley; crosswind drift adds on
-  // top, which is why mission 2 passes need constant correction.
-  state.wind = windAt(state.dist, state.plots);
-  const lateral = state.bank * (state.speed / 3.6) * 0.62 * authority;
-  state.x = clamp(
-    state.x + (lateral + state.wind) * dt,
-    -CONFIG.valleyHalfWidth, CONFIG.valleyHalfWidth);
-  state.heading = 90 + state.bank * 34 + state.wind * 0.8;
-
-  state.dist += (state.speed / 3.6) * dt;
-
-  resolveSpray(state, Boolean(input.spray), dt);
-  resolvePlotsPassed(state);
-  resolveGround(state);
-
-  if (!state.over && state.fuel <= 0) {
-    endSortie(state, false,
-      'Fuel dry. The engine coughs out over the terraces and the day ends in a flooded paddy.');
+  // --- hook a waiting climber ---
+  const target = activeClimber(state);
+  if (!w.carrying && target && slow
+      && Math.hypot(hook.s - target.s, hook.lat - target.lat) < CONFIG.attachRadius
+      && Math.abs(hook.alt - target.alt) < 13) {
+    w.carrying = target;
+    target.state = 'carrying';
+    state.score += 100;
+    state.events.push(`Hooked ${target.name} — lift slow, mind the swing`);
   }
-  if (!state.over && state.dist > CONFIG.courseEnd) {
-    endSortie(state, false,
-      'Out of valley. The paddies run out and the unsprayed plots stay unsprayed.');
+
+  // --- deliver to a pad: low, slow, stretcher over the circle ---
+  const { pad, d: padDist } = nearestPad(state);
+  const overPad = Math.hypot(hook.s - pad.s, hook.lat - pad.lat) < CONFIG.padRadius;
+  if (w.carrying && overPad && hook.alt - pad.alt < 16 && slow) {
+    const gentle = Math.abs(h.valt) < 2.5 && Math.abs(w.angle) < 0.25;
+    w.carrying.state = 'rescued';
+    state.rescuedTotal += 1;
+    state.score += CONFIG.scoreRescue + (gentle ? CONFIG.scoreGentle : 0);
+    state.events.push(gentle
+      ? `${w.carrying.name} delivered gently +${CONFIG.scoreRescue + CONFIG.scoreGentle}`
+      : `${w.carrying.name} delivered +${CONFIG.scoreRescue}`);
+    w.carrying = null;
+    w.len = Math.min(w.len, 18);
+    if (missionRescued(state) >= MISSIONS[state.mission].rescues) {
+      if (state.mission >= MISSIONS.length - 1) {
+        state.phase = 'won';
+        state.score += Math.round(h.fuel * 4 + h.hull * 3);
+        state.message = 'All five climbers safe. Blackcliff crew stands down.';
+      } else {
+        state.mission += 1;
+        h.fuel = Math.min(100, h.fuel + 60);
+        state.events.push(MISSIONS[state.mission].title);
+      }
+    }
+  }
+
+  // --- landing on a pad refuels and patches the hull ---
+  h.landed = false;
+  if (padDist < CONFIG.padRadius && h.alt - pad.alt < 7
+      && Math.hypot(h.vs, h.vlat) < 4 && h.valt <= 0.5) {
+    h.alt = pad.alt + 5;
+    h.valt = 0;
+    h.landed = true;
+    if (h.fuel < 100 || h.hull < 100) state.events.push('On the pad — fuel and patches');
+    h.fuel = Math.min(100, h.fuel + 26 * dt);
+    h.hull = Math.min(100, h.hull + 14 * dt);
+  }
+
+  // --- hazards: rock face, sea, stretcher dragging the cliff ---
+  if (h.lat > CONFIG.cliffLat - 4 && h.alt < CONFIG.cliffTop) {
+    h.hull -= CONFIG.hullCliffHit * dt * 2.2;
+    h.vlat = -Math.abs(h.vlat) - 3;
+    h.lat = CONFIG.cliffLat - 5;
+    state.events.push('ROTOR NEAR ROCK — hull damage');
+    if (h.hull <= 0) return lose(state, 'Clipped the cliff face');
+  }
+  if (h.alt <= 3 && !h.landed) return lose(state, 'Into the sea');
+  if (w.carrying && hook.lat > CONFIG.cliffLat + 2 && hook.alt < CONFIG.cliffTop) {
+    state.score = Math.max(0, state.score - 40 * dt);
+    state.events.push('Stretcher scraping rock!');
   }
   return state;
 }
 
-// Spraying: the tank drains whenever the booms are on, but coverage
-// only counts low over a marked plot. Spraying over the village is a
-// fine, once per zone. Spraying high or off-plot is just waste — the
-// discipline the whole game is about.
-function resolveSpray(state, wantSpray, dt) {
-  state.spraying = wantSpray && state.tank > 0;
-  state.sprayEffective = false;
-  if (!state.spraying) return;
-  state.tank = Math.max(0, state.tank - CONFIG.sprayDrain * dt);
-  const height = agl(state);
-  const village = villageUnder(state);
-  if (village && height <= CONFIG.sprayMaxAgl + 14 && !village.fined) {
-    village.fined = true;
-    state.fines += 1;
-    state.score = Math.max(0, state.score - CONFIG.villageFine);
-    say(state, `You sprayed the village! Fine −${CONFIG.villageFine}. Keep the booms off over the huts.`);
-    return;
-  }
-  const plot = plotUnder(state);
-  if (plot && height >= CONFIG.sprayMinAgl && height <= CONFIG.sprayMaxAgl) {
-    state.sprayEffective = true;
-    plot.coverage = Math.min(100, plot.coverage + CONFIG.coverageRate * dt);
-    if (plot.coverage >= CONFIG.coverageDone && !plot.done) {
-      plot.done = true;
-      state.plots += 1;
-      state.score += CONFIG.plotScore + Math.round(plot.coverage);
-      say(state, state.plots >= CONFIG.winPlots
-        ? `Plot ${state.plots} sprayed — that is the day done. Land on the strip.`
-        : `Plot ${state.plots} sprayed (${Math.round(plot.coverage)}% covered).`);
-    }
-  }
-}
-
-// A plot flown past under-covered is missed; the two spare plots mean
-// the day can still be saved, but the tank you wasted is gone.
-function resolvePlotsPassed(state) {
-  for (const plot of state.course.plots) {
-    if (!plot.done && !plot.passed && state.dist > plot.dist + plot.length + 30) {
-      plot.passed = true;
-      state.missed += 1;
-      if (plot.coverage > 5) {
-        say(state, `Plot only ${Math.round(plot.coverage)}% covered — not enough. It stays hungry.`);
-      } else {
-        say(state, 'A marked plot went by unsprayed.');
-      }
-    }
-  }
-}
-
-// Ground contact: on the grass strip, slow and gentle, it is a
-// touch-and-go landing (refill + repair, or the winning landing).
-// Anywhere else, or too fast, it is a scrape that costs hull.
-function resolveGround(state) {
-  const ground = groundHeight(state.dist, state.x);
-  state.scraping = false;
-  if (state.alt > ground + 4) return;
-  const strip = stripUnder(state);
-  if (strip && !strip.used &&
-      state.speed <= CONFIG.landingMaxSpeed && state.vy >= -7.5) {
-    strip.used = true;
-    state.landings += 1;
-    state.score += CONFIG.landingScore;
-    const wasDry = state.tank < 40 || state.fuel < 45;
-    state.fuel = CONFIG.fuelStart;
-    state.tank = CONFIG.tankStart;
-    state.hull = Math.min(CONFIG.hullStart, state.hull + 45);
-    state.refilled = true;
-    state.alt = ground + 17;
-    state.vy = 4;
-    state.speed = Math.max(state.speed, 112);
-    if (state.plots >= CONFIG.winPlots) {
-      state.landedFinal = true;
-      endSortie(state, true,
-        'Eight plots sprayed and wheels on the grass. The terraces glow green behind you.');
-      return;
-    }
-    say(state, wasDry
-      ? 'Touch-and-go! Fuel and tank full, hull patched. Back to the plots.'
-      : 'Touch-and-go on the strip. Topped up and patched.');
-    return;
-  }
-  if (strip && state.speed > CONFIG.landingMaxSpeed) {
-    say(state, 'Too fast to touch down — throttle back and float it on.');
-  }
-  state.scraping = true;
-  state.hull -= CONFIG.scrapeDamage;
-  state.alt = ground + 15;
-  state.vy = 3.5;
-  state.speed = Math.max(CONFIG.stallSpeed + 8, state.speed - 16);
-  if (!strip) say(state, 'Terrace bank! Hull damaged — the strip can patch that.');
-  if (state.hull <= 0) {
-    state.hull = 0;
-    endSortie(state, false,
-      'The airframe gives up in a flooded terrace. The paddies keep their pests today.');
-  }
-}
-
-function say(state, text) {
-  state.message = text;
-  state.messageTime = 0;
-}
-
-function endSortie(state, won, reason) {
-  state.over = true;
-  state.won = won;
-  state.endReason = reason;
+function lose(state, why) {
+  state.phase = 'lost';
+  state.message = why;
+  return state;
 }
