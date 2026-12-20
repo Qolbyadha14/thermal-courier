@@ -1,5 +1,5 @@
 // Deterministic seeded random: the same seed always lays out the same
-// valley, rings and thermals, so a run can be replayed and unit-tested.
+// valley and spray plots, so a run can be replayed and unit-tested.
 export function makeRng(seed) {
   let s = (seed >>> 0) || 1;
   return function next() {
@@ -10,7 +10,7 @@ export function makeRng(seed) {
   };
 }
 
-// Stable hash for scenery cells (field colours, village lights): pure
+// Stable hash for scenery cells (field colours, hut placement): pure
 // function of the cell coordinates, no state, no clock, no Math.random.
 export function cellHash(a, b) {
   let h = (a * 374761393 + b * 668265263) >>> 0;
