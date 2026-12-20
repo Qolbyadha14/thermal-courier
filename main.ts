@@ -1,8 +1,9 @@
-// Thermal Courier — hand-in program (Node 22, standard library only,
+// Paddy Duster — hand-in program (Node 22, standard library only,
 // deterministic: no network, no random, no clock in this entrypoint).
 // The game is the static site in game/ (open game/index.html in a desktop
-// browser; no build step, no network): a one-button glider courier over
-// rice terraces at dusk. This program copies game/ and screenshots/ to
+// browser; no build step, no network): a powered crop-duster spraying
+// terraced paddy plots in clear morning light, landing on a grass strip
+// to refill. This program copies game/ and screenshots/ to
 // /output and writes /output/dossier.json with the vendored make.fun
 // library, which is what the judge reads.
 // Outside the grader, MAKEFUN_OUTPUT_DIR stands in for /output:
@@ -35,7 +36,7 @@ const caps: DossierCaps = {
 
 try {
   writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-  console.log('Thermal Courier: dossier.json written to', out);
+  console.log('Paddy Duster: dossier.json written to', out);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   console.error(`main.ts: no dossier.json written: ${err.message}`);
