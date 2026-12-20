@@ -1,29 +1,21 @@
-// Crosswind model: calm for the first three plots, then a gusting
-// side wind for the rest of the sortie. Pure function of distance and
-// progress — no clock, no unseeded random — so the bot simulation and
-// the browser feel exactly the same gusts, and a run can be replayed.
-//
-// Returns lateral drift in metres per second (positive pushes the
-// aircraft toward +x). The pilot compensates with bank; the HUD arrow
-// shows the same number this function returns.
-export function windAt(dist, plotsDone) {
-  if (plotsDone < 3) {
-    // Mission 1: a breath of air so the gauge is alive, nothing more.
-    return Math.sin(dist / 300) * 0.8;
-  }
-  // Mission 2 onward: a steady crosswind that veers along the valley,
-  // with sharper gusts layered on top. Peaks near 9 m/s — enough to
-  // blow an uncorrected spray pass off the plot, never enough to make
-  // the plot unreachable with honest bank.
-  const steady = 5.2 * Math.sin(dist / 430 + 0.6);
-  const gust = 2.6 * Math.sin(dist / 61) + 1.4 * Math.sin(dist / 23 + 1.9);
-  return steady + gust;
+// Crosswind off the sea: deterministic gusts that shove the helicopter
+// and swing the stretcher. Stronger on later missions.
+import { CONFIG } from './config.js';
+
+export function windAt(state) {
+  const peak = CONFIG.gustMission[state.mission] || 1.5;
+  const t = state.time;
+  const gust = Math.sin(t * 0.45) * 0.55
+    + Math.sin(t * 1.31 + 1.7) * 0.3
+    + Math.sin(t * 3.1) * 0.15;
+  // Positive blows toward the cliff (the dangerous direction).
+  return peak * (0.35 + 0.65 * Math.max(-1, gust));
 }
 
-// Compass-style label for the HUD: which way the drift pushes you,
-// in words a first-time pilot acts on without thinking.
-export function windLabel(wind) {
-  const strength = Math.abs(wind);
-  if (strength < 1.2) return 'calm';
-  return wind > 0 ? 'pushing right' : 'pushing left';
+export function windWords(wind) {
+  const a = Math.abs(wind);
+  if (a < 2) return 'calm';
+  if (a < 5) return 'breeze to cliff';
+  if (a < 8) return 'gusting to cliff';
+  return 'STORM PUSH to cliff';
 }
